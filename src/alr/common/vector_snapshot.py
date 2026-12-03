@@ -18,7 +18,7 @@ import tempfile
 import zipfile
 from datetime import datetime
 from pathlib import Path
-
+import re
 from alr.common.sql_store import AnalyzedDataStore, COLUMNS, DB_PATH
 from alr.rag_builders.vector_db_updater import (
     create_faiss_index_cosine,
@@ -418,6 +418,202 @@ def build_table_vector_snapshot_zip(
             "snapshot_columns": snap_cols,
             "vector_columns": vec_cols,
             "doc_count": len(rows),
+            "vector_count": len(entries),
+            "embedding": read_index_metadata(index_path) or {},
+        }
+        manifest_path = tmp_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in (snap_db_path, index_path, meta_path, entries_path, manifest_path):
+                if p.exists():
+                    zf.write(p, arcname=p.name)
+
+    return manifest
+
+def _iter_pg_dump_rows(
+    src_path: str | Path,
+    table_name: str,
+    meta: dict,
+    max_rows: int | None = None,
+):
+    """
+    Stream dict rows from a PostgreSQL dump's COPY block or INSERT statements
+    using byte offsets produced by `index_sql_dump`.
+    """
+    columns = meta.get("columns") or []
+    yielded = 0
+
+    with open(src_path, "rb") as src:
+        if "copy_data_offset" in meta:
+            src.seek(meta["copy_data_offset"])
+            for raw_line in src:
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line == r"\.":
+                    break
+                vals = [None if v == r"\N" else v for v in line.split("\t")]
+                row = {
+                    columns[i]: (vals[i] if i < len(vals) else None)
+                    for i in range(len(columns))
+                }
+                row["__rowid__"] = yielded + 1
+                yield row
+                yielded += 1
+                if max_rows and yielded >= max_rows:
+                    break
+
+        elif "insert_offset" in meta:
+            insert_vals_re = re.compile(r"VALUES\s*\((.+)\)\s*;", re.IGNORECASE)
+            target_prefix = f"INSERT INTO {table_name}".upper()
+            target_prefix_quoted = f'INSERT INTO "{table_name}"'.upper()
+            src.seek(meta["insert_offset"])
+            for raw_line in src:
+                decoded = raw_line.decode("utf-8", errors="replace").strip()
+                upper_dec = decoded.upper()
+                if upper_dec.startswith(target_prefix) or upper_dec.startswith(target_prefix_quoted):
+                    m = insert_vals_re.search(decoded)
+                    if not m:
+                        continue
+                    raw_vals = [v.strip().strip("'") for v in m.group(1).split(",")]
+                    vals = [None if v.upper() == "NULL" else v for v in raw_vals]
+                    col_names = columns if columns else [f"col_{i}" for i in range(len(vals))]
+                    row = {
+                        col_names[i]: (vals[i] if i < len(vals) else None)
+                        for i in range(len(col_names))
+                    }
+                    row["__rowid__"] = yielded + 1
+                    yield row
+                    yielded += 1
+                    if max_rows and yielded >= max_rows:
+                        break
+
+
+def build_pg_dump_table_vector_snapshot_zip(
+    src_path: str | Path,
+    table_name: str,
+    meta: dict,
+    snapshot_columns: list[str],
+    vector_columns: list[str],
+    zip_path: str | Path,
+    id_column: str | None = None,
+    label_column: str | None = None,
+    max_rows: int | None = None,
+    method: str | None = None,
+    service: str | None = None,
+    model: str | None = None,
+) -> dict:
+    """
+    Stream a table from a PostgreSQL `.sql` dump, build a SQLite `snapshot.db`
+    and per-cell FAISS vector index (`vectors.bin`), and pack them into `zip_path`.
+    """
+    all_cols = list(meta.get("columns") or [])
+    valid_cols = set(all_cols)
+
+    snap_cols = [c for c in snapshot_columns if c in valid_cols]
+    vec_cols = [c for c in vector_columns if c in valid_cols]
+    if not vec_cols:
+        raise ValueError("Select at least one column to vectorize.")
+
+    for extra in (id_column, label_column, *vec_cols):
+        if extra and extra in valid_cols and extra not in snap_cols:
+            snap_cols.append(extra)
+    if not snap_cols:
+        snap_cols = list(all_cols)
+
+    zip_path = Path(zip_path)
+    if zip_path.suffix.lower() != ".zip":
+        zip_path = zip_path.with_suffix(".zip")
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        snap_db_path = tmp_dir / "snapshot.db"
+
+        col_defs = ", ".join(f'"{c}" TEXT' for c in snap_cols)
+        col_names = ", ".join(f'"{c}"' for c in snap_cols)
+        placeholders = ", ".join("?" for _ in snap_cols)
+
+        snap_conn = sqlite3.connect(str(snap_db_path))
+        entries = []
+        texts = []
+        row_count = 0
+        batch: list[list] = []
+
+        try:
+            snap_conn.execute(f'CREATE TABLE "{table_name}" ({col_defs})')
+            for row in _iter_pg_dump_rows(src_path, table_name, meta, max_rows=max_rows):
+                row_count += 1
+                batch.append([row.get(c) for c in snap_cols])
+                if len(batch) >= 2000:
+                    snap_conn.executemany(
+                        f'INSERT INTO "{table_name}" ({col_names}) VALUES ({placeholders})',
+                        batch,
+                    )
+                    batch.clear()
+
+                row_id = str(row.get(id_column) if id_column else row.get("__rowid__") or "")
+                row_label = str(row.get(label_column) or "") if label_column else ""
+                for col in vec_cols:
+                    text = _cell_to_text(row.get(col))
+                    if not text:
+                        continue
+                    entries.append({
+                        "id": len(entries),
+                        "uuid": row_id,
+                        "title": row_label,
+                        "column": col,
+                        "text": text,
+                    })
+                    texts.append(text)
+
+            if batch:
+                snap_conn.executemany(
+                    f'INSERT INTO "{table_name}" ({col_names}) VALUES ({placeholders})',
+                    batch,
+                )
+            snap_conn.commit()
+        finally:
+            snap_conn.close()
+
+        if row_count == 0:
+            raise ValueError(f"No data rows found for table '{table_name}'.")
+        if not texts:
+            raise ValueError("No non-empty text found in the selected columns to vectorize.")
+
+        clean_method = (method or "").strip().lower() or None
+        clean_service = (service or "").strip() or None if clean_method != "local" else None
+        clean_model = (model or "").strip() or None if clean_method != "local" else None
+
+        vectors = vectorize_strings(
+            texts,
+            method=clean_method,
+            service=clean_service,
+            model=clean_model,
+        )
+        index = create_faiss_index_cosine(vectors)
+
+        index_path = tmp_dir / "vectors.bin"
+        save_index_file(
+            index,
+            index_path,
+            method=clean_method,
+            service=clean_service,
+            model=clean_model,
+        )
+        meta_path = Path(str(index_path) + ".meta.json")
+
+        entries_path = tmp_dir / "vector_entries.json"
+        entries_path.write_text(json.dumps(entries, ensure_ascii=False), encoding="utf-8")
+
+        manifest = {
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "table_name": table_name,
+            "id_column": id_column or "rowid",
+            "label_column": label_column,
+            "source_folders": [],
+            "snapshot_columns": snap_cols,
+            "vector_columns": vec_cols,
+            "doc_count": row_count,
             "vector_count": len(entries),
             "embedding": read_index_metadata(index_path) or {},
         }
