@@ -1990,20 +1990,56 @@ class ReviewApp:
 
         self._vs_snap_vars = {}
         self._vs_vec_vars = {}
+        self._vs_vec_checks = {}
         self._vs_last_results = []
+        self._vs_ext_tables = {}       # table_name -> meta (for external .sql/.dump/.db)
+        self._vs_ext_resolved_path = ""
+        self._vs_ext_is_sqlite = True
+        self._vs_current_cols = []
+        self._vs_locked_id_col = "uuid"
 
         # --- Part 1: Build Snapshot + Vector DB Zip ---
         build_lf = ttk.LabelFrame(tab, text="1. Create SQLite Snapshot & Vector DB (.zip)")
         build_lf.pack(fill="x", padx=8, pady=(8, 4))
 
-        # Storage folders (multi-select)
+        # Source mode: Active Review SQLite DB vs External .sql / .dump / .db file
+        src_bar = ttk.Frame(build_lf)
+        src_bar.pack(fill="x", padx=6, pady=(4, 2))
+        ttk.Label(src_bar, text="Data source:").pack(side="left")
+        self._vs_src_mode = tk.StringVar(value="review_db")
+        ttk.Radiobutton(
+            src_bar, text="Active Review Database", value="review_db",
+            variable=self._vs_src_mode, command=self._vs_on_source_mode_change,
+        ).pack(side="left", padx=(6, 10))
+        ttk.Radiobutton(
+            src_bar, text="External .sql / .dump / .db file", value="external_file",
+            variable=self._vs_src_mode, command=self._vs_on_source_mode_change,
+        ).pack(side="left", padx=4)
+
+        # External file + table selector row (shown only in external_file mode)
+        self._vs_ext_bar = ttk.Frame(build_lf)
+        ttk.Label(self._vs_ext_bar, text="File:").pack(side="left")
+        self._vs_ext_path_var = tk.StringVar()
+        ttk.Entry(self._vs_ext_bar, textvariable=self._vs_ext_path_var, width=44).pack(
+            side="left", fill="x", expand=True, padx=4
+        )
+        ttk.Button(self._vs_ext_bar, text="Browse…", command=self._vs_browse_external_sql).pack(side="left", padx=2)
+        ttk.Label(self._vs_ext_bar, text="Table:").pack(side="left", padx=(8, 2))
+        self._vs_ext_table_var = tk.StringVar()
+        self._vs_ext_table_cb = ttk.Combobox(
+            self._vs_ext_bar, textvariable=self._vs_ext_table_var, width=24, state="readonly"
+        )
+        self._vs_ext_table_cb.pack(side="left", padx=2)
+        self._vs_ext_table_cb.bind("<<ComboboxSelected>>", lambda _e: self._vs_on_external_table_select())
+
+        # Middle split: Storage folders (left) + Snap/Vec column picker (right)
         top_split = ttk.Frame(build_lf)
         top_split.pack(fill="x", padx=6, pady=4)
 
-        fld_frame = ttk.LabelFrame(top_split, text="Storage folders (multi-select)")
-        fld_frame.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        self._vs_fld_frame = ttk.LabelFrame(top_split, text="Storage folders (multi-select)")
+        self._vs_fld_frame.pack(side="left", fill="both", expand=True, padx=(0, 6))
 
-        fld_list_wrap = ttk.Frame(fld_frame)
+        fld_list_wrap = ttk.Frame(self._vs_fld_frame)
         fld_list_wrap.pack(fill="both", expand=True, padx=4, pady=4)
         self._vs_folder_list = tk.Listbox(
             fld_list_wrap, selectmode="extended", height=5, exportselection=False
@@ -2013,68 +2049,34 @@ class ReviewApp:
         f_vsb.pack(side="right", fill="y")
         self._vs_folder_list.pack(side="left", fill="both", expand=True)
 
-        f_btns = ttk.Frame(fld_frame)
+        f_btns = ttk.Frame(self._vs_fld_frame)
         f_btns.pack(fill="x", padx=4, pady=(0, 4))
         ttk.Button(f_btns, text="Select all",
                    command=lambda: self._vs_folder_list.select_set(0, tk.END)).pack(side="left")
         ttk.Button(f_btns, text="Clear",
                    command=lambda: self._vs_folder_list.selection_clear(0, tk.END)).pack(side="left", padx=4)
-        ttk.Button(f_btns, text="Refresh", command=self._vs_refresh_folders).pack(side="right")
+        ttk.Button(f_btns, text="Refresh", command=self._vs_refresh_sources).pack(side="right")
 
-        # Column picker: Snapshot + Vectorize checkboxes per column
-        col_frame = ttk.LabelFrame(top_split, text="Columns (Snap = include in snapshot.db, Vec = vectorize)")
+        col_frame = ttk.LabelFrame(top_split, text="Columns (Snap = prerequisite for Vec)")
         col_frame.pack(side="left", fill="both", expand=True)
 
-        c_canvas = tk.Canvas(col_frame, height=130, highlightthickness=0)
+        c_canvas = tk.Canvas(col_frame, height=140, highlightthickness=0)
         c_vsb = ttk.Scrollbar(col_frame, orient="vertical", command=c_canvas.yview)
-        c_inner = ttk.Frame(c_canvas)
+        self._vs_col_inner = ttk.Frame(c_canvas)
         c_canvas.configure(yscrollcommand=c_vsb.set)
         c_vsb.pack(side="right", fill="y")
         c_canvas.pack(side="left", fill="both", expand=True)
-        c_canvas.create_window((0, 0), window=c_inner, anchor="nw")
-        c_inner.bind("<Configure>", lambda e: c_canvas.configure(scrollregion=c_canvas.bbox("all")))
-
-        default_snap = set(DEFAULT_TICKED_SQL_COLUMNS)
-        default_vec = set(DEFAULT_VECTOR_COLUMNS)
-        self._vs_vec_checks = {}
-
-        for i, col in enumerate(COLUMNS):
-            row_idx = i // 2
-            col_offset = (i % 2) * 3
-
-            snap_on = (col == "uuid") or (col in default_snap)
-            vec_on = snap_on and (col != "uuid") and (col in default_vec)
-
-            s_var = tk.BooleanVar(value=snap_on)
-            v_var = tk.BooleanVar(value=vec_on)
-            self._vs_snap_vars[col] = s_var
-            self._vs_vec_vars[col] = v_var
-
-            ttk.Label(c_inner, text=col, width=24, anchor="w").grid(
-                row=row_idx, column=col_offset, sticky="w", padx=(6, 2), pady=1
-            )
-            ttk.Checkbutton(
-                c_inner, text="Snap", variable=s_var,
-                command=lambda c=col: self._vs_sync_vec_state(c),
-                state="disabled" if col == "uuid" else "normal",
-            ).grid(row=row_idx, column=col_offset + 1, sticky="w", padx=2)
-
-            vec_chk = ttk.Checkbutton(
-                c_inner, text="Vec", variable=v_var,
-                state="normal" if (snap_on and col != "uuid") else "disabled",
-            )
-            vec_chk.grid(row=row_idx, column=col_offset + 2, sticky="w", padx=(2, 10))
-            self._vs_vec_checks[col] = vec_chk
+        c_canvas.create_window((0, 0), window=self._vs_col_inner, anchor="nw")
+        self._vs_col_inner.bind("<Configure>", lambda e: c_canvas.configure(scrollregion=c_canvas.bbox("all")))
 
         c_btns = ttk.Frame(build_lf)
         c_btns.pack(fill="x", padx=6, pady=(0, 4))
-        ttk.Button(c_btns, text="Snap: All",
-                   command=lambda: self._vs_set_all_snap(True)).pack(side="left")
-        ttk.Button(c_btns, text="Snap: None",
-                   command=lambda: self._vs_set_all_snap(False)).pack(side="left", padx=4)
+        ttk.Button(c_btns, text="Snap: All", command=lambda: self._vs_set_all_snap(True)).pack(side="left")
+        ttk.Button(c_btns, text="Snap: None", command=lambda: self._vs_set_all_snap(False)).pack(side="left", padx=4)
         ttk.Button(c_btns, text="Vec: None",
                    command=lambda: [v.set(False) for v in self._vs_vec_vars.values()]).pack(side="left", padx=8)
-        
+        ttk.Button(c_btns, text="Reset Defaults", command=self._vs_reset_default_columns).pack(side="left", padx=4)
+
         # Embedding backend selection (method, service, optional model override)
         from alr.rag_builders.vector_db_updater import _current_backend
         cur_method, cur_service = _current_backend()
@@ -2177,16 +2179,65 @@ class ReviewApp:
         ttk.Button(act_bar, text="Export CSV…",
                    command=lambda: self._vs_export_results("csv")).pack(side="right", padx=4)
 
-        self._vs_refresh_folders()
+        self._vs_refresh_sources()
+        self._vs_populate_columns(list(COLUMNS), locked_id="uuid", use_review_defaults=True)
 
-    def _vs_refresh_folders(self):
-        self._vs_folder_list.delete(0, tk.END)
-        for folder in self.store.list_source_folders():
-            self._vs_folder_list.insert(tk.END, folder)
-            
+    def _vs_populate_columns(self, cols: list[str], locked_id: str | None = "uuid", use_review_defaults: bool = True):
+        for w in self._vs_col_inner.winfo_children():
+            w.destroy()
+        self._vs_snap_vars = {}
+        self._vs_vec_vars = {}
+        self._vs_vec_checks = {}
+        self._vs_current_cols = list(cols)
+        self._vs_locked_id_col = locked_id
+
+        default_snap = set(DEFAULT_TICKED_SQL_COLUMNS)
+        default_vec = set(DEFAULT_VECTOR_COLUMNS)
+
+        for i, col in enumerate(cols):
+            row_idx = i // 2
+            col_offset = (i % 2) * 3
+            is_id = (col == locked_id)
+
+            if use_review_defaults:
+                snap_on = is_id or (col in default_snap)
+                vec_on = snap_on and (not is_id) and (col in default_vec)
+            else:
+                snap_on = True
+                vec_on = (not is_id) and (col != "source_folder")
+
+            s_var = tk.BooleanVar(value=snap_on)
+            v_var = tk.BooleanVar(value=vec_on)
+            self._vs_snap_vars[col] = s_var
+            self._vs_vec_vars[col] = v_var
+
+            ttk.Label(self._vs_col_inner, text=col, width=24, anchor="w").grid(
+                row=row_idx, column=col_offset, sticky="w", padx=(6, 2), pady=1
+            )
+            ttk.Checkbutton(
+                self._vs_col_inner, text="Snap", variable=s_var,
+                command=lambda c=col: self._vs_sync_vec_state(c),
+                state="disabled" if is_id else "normal",
+            ).grid(row=row_idx, column=col_offset + 1, sticky="w", padx=2)
+
+            vec_chk = ttk.Checkbutton(
+                self._vs_col_inner, text="Vec", variable=v_var,
+                state="normal" if (snap_on and not is_id) else "disabled",
+            )
+            vec_chk.grid(row=row_idx, column=col_offset + 2, sticky="w", padx=(2, 10))
+            self._vs_vec_checks[col] = vec_chk
+
+    def _vs_reset_default_columns(self):
+        use_defaults = (self._vs_src_mode.get() == "review_db")
+        self._vs_populate_columns(
+            self._vs_current_cols,
+            locked_id=self._vs_locked_id_col,
+            use_review_defaults=use_defaults,
+        )
+
     def _vs_sync_vec_state(self, col: str):
         """Enable Vec only when Snap is checked; unchecking Snap clears and disables Vec."""
-        if col == "uuid":
+        if col == self._vs_locked_id_col:
             return
         if self._vs_snap_vars[col].get():
             self._vs_vec_checks[col].configure(state="normal")
@@ -2195,13 +2246,92 @@ class ReviewApp:
             self._vs_vec_checks[col].configure(state="disabled")
 
     def _vs_set_all_snap(self, checked: bool):
-        """Toggle all non-uuid Snap checkboxes and keep every Vec checkbox in sync."""
+        """Toggle all non-ID Snap checkboxes and keep every Vec checkbox in sync."""
         for col, var in self._vs_snap_vars.items():
-            if col == "uuid":
+            if col == self._vs_locked_id_col:
                 continue
             var.set(checked)
             self._vs_sync_vec_state(col)
-            
+
+    def _vs_on_source_mode_change(self):
+        mode = self._vs_src_mode.get()
+        if mode == "external_file":
+            self._vs_ext_bar.pack(fill="x", padx=6, pady=(2, 4), after=self._vs_ext_bar.master.winfo_children()[0])
+            self._vs_fld_frame.pack_forget()
+            if self._vs_ext_table_var.get():
+                self._vs_on_external_table_select()
+        else:
+            self._vs_ext_bar.pack_forget()
+            top_split = self._vs_fld_frame.master
+            self._vs_fld_frame.pack(side="left", fill="both", expand=True, padx=(0, 6), before=top_split.winfo_children()[0])
+            self._vs_populate_columns(list(COLUMNS), locked_id="uuid", use_review_defaults=True)
+
+    def _vs_browse_external_sql(self):
+        path = filedialog.askopenfilename(
+            title="Select a .sql, .dump, or SQLite file",
+            filetypes=[
+                ("SQL / Dump / SQLite files", "*.sql *.dump *.db *.sqlite *.sqlite3"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        self._vs_ext_path_var.set(path)
+        from alr.ui.web.vector_snapshot_app import (
+            _is_pg_custom_dump, _resolve_pg_custom_dump, _is_sqlite_file,
+            index_sqlite_db, index_sql_dump,
+        )
+
+        holder = {}
+
+        def work(progress, should_cancel):
+            resolved = path
+            if _is_pg_custom_dump(path):
+                progress(text="Converting PostgreSQL custom .dump via pg_restore…")
+                resolved = _resolve_pg_custom_dump(path, os.path.getmtime(path))
+            is_sq = _is_sqlite_file(resolved)
+            progress(text="Indexing tables and columns…")
+            tables = (
+                index_sqlite_db(resolved, os.path.getmtime(resolved))
+                if is_sq
+                else index_sql_dump(resolved, os.path.getmtime(resolved))
+            )
+            holder.update(resolved=resolved, is_sqlite=is_sq, tables=tables)
+            return len(tables)
+
+        def on_success(_n):
+            tables = holder.get("tables") or {}
+            if not tables:
+                messagebox.showwarning("No tables", "No tables were found in the selected file.")
+                return
+            self._vs_ext_resolved_path = holder["resolved"]
+            self._vs_ext_is_sqlite = holder["is_sqlite"]
+            self._vs_ext_tables = tables
+            names = sorted(tables.keys())
+            self._vs_ext_table_cb["values"] = names
+            default_tbl = "documents" if "documents" in tables else names[0]
+            self._vs_ext_table_var.set(default_tbl)
+            self._vs_on_external_table_select()
+
+        self._run_threaded(work, "Inspect SQL / Dump file", "found", on_success=on_success)
+
+    def _vs_on_external_table_select(self):
+        tbl = self._vs_ext_table_var.get()
+        meta = self._vs_ext_tables.get(tbl) or {}
+        cols = meta.get("columns") or []
+        id_col = "uuid" if "uuid" in cols else (meta.get("pk") if meta.get("pk") in cols else None)
+        self._vs_populate_columns(
+            cols,
+            locked_id=id_col,
+            use_review_defaults=(tbl == "documents" and "uuid" in cols),
+        )
+        self._vs_zip_name_var.set(f"{tbl.replace('.', '_')}_vector_snapshot")
+
+    def _vs_refresh_sources(self):
+        self._vs_folder_list.delete(0, tk.END)
+        for folder in self.store.list_source_folders():
+            self._vs_folder_list.insert(tk.END, folder)
+
     def _vs_on_backend_change(self):
         """Toggle service/model controls for local vs API and show the resolved default model."""
         from alr.common.llm_utils import get_default_embedding_model, embedding_model_repo_id
@@ -2222,19 +2352,33 @@ class ReviewApp:
             self._vs_model_hint.config(text=f"(blank = {default_model})")
 
     def _vs_build_zip(self):
-        from alr.common.vector_snapshot import build_vector_snapshot_zip
+        from alr.common.vector_snapshot import (
+            build_vector_snapshot_zip,
+            build_table_vector_snapshot_zip,
+            build_pg_dump_table_vector_snapshot_zip,
+        )
 
-        sel_idx = self._vs_folder_list.curselection()
-        folders = [self._vs_folder_list.get(i) for i in sel_idx]
-        if not folders:
-            messagebox.showinfo("No folders", "Select at least one storage folder first.")
-            return
-
-        snap_cols = [c for c in COLUMNS if self._vs_snap_vars[c].get()]
-        vec_cols = [c for c in COLUMNS if self._vs_vec_vars[c].get()]
+        mode = self._vs_src_mode.get()
+        snap_cols = [c for c in self._vs_current_cols if self._vs_snap_vars[c].get()]
+        vec_cols = [c for c in self._vs_current_cols if self._vs_vec_vars[c].get()]
         if not vec_cols:
             messagebox.showinfo("No vector columns", "Tick 'Vec' on at least one column to vectorize.")
             return
+
+        folders = []
+        if mode == "review_db":
+            sel_idx = self._vs_folder_list.curselection()
+            folders = [self._vs_folder_list.get(i) for i in sel_idx]
+            if not folders:
+                messagebox.showinfo("No folders", "Select at least one storage folder first.")
+                return
+        else:
+            if not self._vs_ext_resolved_path or not os.path.isfile(self._vs_ext_resolved_path):
+                messagebox.showinfo("No file", "Choose a valid .sql, .dump, or .db file first.")
+                return
+            if not self._vs_ext_table_var.get():
+                messagebox.showinfo("No table", "Select a table first.")
+                return
 
         default_name = (self._vs_zip_name_var.get().strip() or "vector_snapshot")
         if not default_name.lower().endswith(".zip"):
@@ -2251,25 +2395,60 @@ class ReviewApp:
         if not out_path:
             return
 
-        holder = {}
 
         method = self._vs_method_var.get().strip().lower()
         service = self._vs_service_var.get().strip() if method == "api" else None
         model = self._vs_model_var.get().strip() or None if method == "api" else None
+        holder = {}
 
         def work(progress, should_cancel):
-            manifest = build_vector_snapshot_zip(
-                source_folders=folders,
-                snapshot_columns=snap_cols,
-                vector_columns=vec_cols,
-                zip_path=out_path,
-                db_path=self.store.db_path,
-                method=method,
-                service=service,
-                model=model,
-                progress_callback=progress,
-                should_cancel=should_cancel,
-            )
+            if mode == "review_db":
+                manifest = build_vector_snapshot_zip(
+                    source_folders=folders,
+                    snapshot_columns=snap_cols,
+                    vector_columns=vec_cols,
+                    zip_path=out_path,
+                    db_path=self.store.db_path,
+                    method=method,
+                    service=service,
+                    model=model,
+                    progress_callback=progress,
+                    should_cancel=should_cancel,
+                )
+            else:
+                tbl = self._vs_ext_table_var.get()
+                meta = self._vs_ext_tables.get(tbl) or {}
+                cols = meta.get("columns") or []
+                id_col = "uuid" if "uuid" in cols else (meta.get("pk") if meta.get("pk") in cols else None)
+                lbl_col = "title" if "title" in cols else ("name" if "name" in cols else None)
+                progress(text=f"Vectorizing table '{tbl}' ({len(vec_cols)} column(s))…")
+                if self._vs_ext_is_sqlite:
+                    manifest = build_table_vector_snapshot_zip(
+                        source_db_path=self._vs_ext_resolved_path,
+                        table_name=tbl,
+                        snapshot_columns=snap_cols,
+                        vector_columns=vec_cols,
+                        zip_path=out_path,
+                        id_column=id_col,
+                        label_column=lbl_col,
+                        method=method,
+                        service=service,
+                        model=model,
+                    )
+                else:
+                    manifest = build_pg_dump_table_vector_snapshot_zip(
+                        src_path=self._vs_ext_resolved_path,
+                        table_name=tbl,
+                        meta=meta,
+                        snapshot_columns=snap_cols,
+                        vector_columns=vec_cols,
+                        zip_path=out_path,
+                        id_column=id_col,
+                        label_column=lbl_col,
+                        method=method,
+                        service=service,
+                        model=model,
+                    )
             holder["manifest"] = manifest
             return manifest["vector_count"]
 
@@ -2278,12 +2457,12 @@ class ReviewApp:
             self._vs_zip_path_var.set(out_path)
             self._vs_show_zip_info(out_path, m)
             self._vs_build_status.config(
-                text=f"Saved {Path(out_path).name} ({m.get('doc_count', 0)} docs, {m.get('vector_count', 0)} vectors)"
+                text=f"Saved {Path(out_path).name} ({m.get('doc_count', 0)} rows, {m.get('vector_count', 0)} vectors)"
             )
             messagebox.showinfo(
                 "Vector Snapshot Created",
                 f"Created:\n{out_path}\n\n"
-                f"Documents: {m.get('doc_count', 0)}\n"
+                f"Rows: {m.get('doc_count', 0)}\n"
                 f"Vectors: {m.get('vector_count', 0)}\n"
                 f"Vectorized columns: {', '.join(m.get('vector_columns', []))}",
             )
@@ -2312,7 +2491,8 @@ class ReviewApp:
             backend_str = f"{method} / {service} / {model}" if service else f"{method} / {model}"
             self._vs_zip_info_lbl.config(
                 text=(
-                    f"Docs: {m.get('doc_count', '?')}  |  Vectors: {m.get('vector_count', '?')}  |  "
+                    f"Table: {m.get('table_name', 'documents')}  |  "
+                    f"Rows: {m.get('doc_count', '?')}  |  Vectors: {m.get('vector_count', '?')}  |  "
                     f"Query backend (auto): {backend_str}"
                 )
             )
