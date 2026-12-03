@@ -657,7 +657,7 @@ def walk_and_process(root: Path) -> None:
 # --------------------------------------------------------------------------- #
 
 def main() -> None:
-    root_path = r"C:\Users\kata_du\git\cameo_git_test\GitLab_syncronization\src"
+    root_path = r"C:\Users\kata_du\git\Cameo_AIFC_plugin_2026\AI_Generated_Failure_Cases_2026x\src\restAPI"
 
     print(f"Starting scan at {root_path}\n")
     walk_and_process(root_path)

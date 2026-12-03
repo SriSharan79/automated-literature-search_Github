@@ -275,3 +275,158 @@ def query_vector_snapshot_zip(
                 "content": item.get("text", ""),
             })
         return results
+    
+def build_table_vector_snapshot_zip(
+    source_db_path: str | Path,
+    table_name: str,
+    snapshot_columns: list[str],
+    vector_columns: list[str],
+    zip_path: str | Path,
+    id_column: str | None = None,
+    label_column: str | None = None,
+    source_folders: list[str] | None = None,
+    method: str | None = None,
+    service: str | None = None,
+    model: str | None = None,
+) -> dict:
+    """
+    Build a SQLite snapshot + per-cell FAISS vector DB from any table in
+    ``source_db_path`` and pack them into ``zip_path``. Returns the manifest dict.
+    """
+    src_conn = sqlite3.connect(str(source_db_path))
+    src_conn.row_factory = sqlite3.Row
+    try:
+        tables = {
+            r[0]
+            for r in src_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        if table_name not in tables:
+            raise ValueError(f"Table '{table_name}' does not exist in the database.")
+
+        table_info = src_conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+        all_cols = [r["name"] for r in table_info]
+        valid_cols = set(all_cols)
+
+        snap_cols = [c for c in snapshot_columns if c in valid_cols]
+        vec_cols = [c for c in vector_columns if c in valid_cols]
+        if not vec_cols:
+            raise ValueError("Select at least one column to vectorize.")
+
+        # Ensure vectorized, ID, and label columns are included in the snapshot
+        for extra in (id_column, label_column, *vec_cols):
+            if extra and extra in valid_cols and extra not in snap_cols:
+                snap_cols.append(extra)
+        if not snap_cols:
+            snap_cols = list(all_cols)
+
+        select_parts = ["rowid AS __rowid__"] + [f'"{c}"' for c in snap_cols]
+        sql = f'SELECT {", ".join(select_parts)} FROM "{table_name}"'
+        params: list = []
+        if source_folders and "source_folder" in valid_cols:
+            placeholders = ", ".join("?" for _ in source_folders)
+            sql += f' WHERE "source_folder" IN ({placeholders})'
+            params.extend(source_folders)
+
+        rows = [dict(r) for r in src_conn.execute(sql, params).fetchall()]
+    finally:
+        src_conn.close()
+
+    if not rows:
+        raise ValueError(f"No rows found in table '{table_name}'.")
+
+    # Build per-cell (row_id, column) entries for vectorization
+    entries = []
+    texts = []
+    for row in rows:
+        row_id = str(row.get(id_column) if id_column else row.get("__rowid__") or "")
+        row_label = str(row.get(label_column) or "") if label_column else ""
+        for col in vec_cols:
+            text = _cell_to_text(row.get(col))
+            if not text:
+                continue
+            entries.append({
+                "id": len(entries),
+                "uuid": row_id,
+                "title": row_label,
+                "column": col,
+                "text": text,
+            })
+            texts.append(text)
+
+    if not texts:
+        raise ValueError("No non-empty text found in the selected columns to vectorize.")
+
+    zip_path = Path(zip_path)
+    if zip_path.suffix.lower() != ".zip":
+        zip_path = zip_path.with_suffix(".zip")
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+
+        # (a) Standalone SQLite snapshot
+        snap_db_path = tmp_dir / "snapshot.db"
+        col_defs = ", ".join(f'"{c}" TEXT' for c in snap_cols)
+        col_names = ", ".join(f'"{c}"' for c in snap_cols)
+        placeholders = ", ".join("?" for _ in snap_cols)
+
+        snap_conn = sqlite3.connect(str(snap_db_path))
+        try:
+            snap_conn.execute(f'CREATE TABLE "{table_name}" ({col_defs})')
+            snap_conn.executemany(
+                f'INSERT INTO "{table_name}" ({col_names}) VALUES ({placeholders})',
+                [[row.get(c) for c in snap_cols] for row in rows],
+            )
+            snap_conn.commit()
+        finally:
+            snap_conn.close()
+
+        # (b) Per-cell vectorization + FAISS index
+        clean_method = (method or "").strip().lower() or None
+        clean_service = (service or "").strip() or None if clean_method != "local" else None
+        clean_model = (model or "").strip() or None if clean_method != "local" else None
+
+        vectors = vectorize_strings(
+            texts,
+            method=clean_method,
+            service=clean_service,
+            model=clean_model,
+        )
+        index = create_faiss_index_cosine(vectors)
+
+        index_path = tmp_dir / "vectors.bin"
+        save_index_file(
+            index,
+            index_path,
+            method=clean_method,
+            service=clean_service,
+            model=clean_model,
+        )
+        meta_path = Path(str(index_path) + ".meta.json")
+
+        entries_path = tmp_dir / "vector_entries.json"
+        entries_path.write_text(json.dumps(entries, ensure_ascii=False), encoding="utf-8")
+
+        manifest = {
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "table_name": table_name,
+            "id_column": id_column or "rowid",
+            "label_column": label_column,
+            "source_folders": list(source_folders or []),
+            "snapshot_columns": snap_cols,
+            "vector_columns": vec_cols,
+            "doc_count": len(rows),
+            "vector_count": len(entries),
+            "embedding": read_index_metadata(index_path) or {},
+        }
+        manifest_path = tmp_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in (snap_db_path, index_path, meta_path, entries_path, manifest_path):
+                if p.exists():
+                    zf.write(p, arcname=p.name)
+
+    return manifest
