@@ -2277,7 +2277,7 @@ class ReviewApp:
         if not path:
             return
         self._vs_ext_path_var.set(path)
-        from alr.ui.web.vector_snapshot_app import (
+        from alr.rag_builders.sql_vector_helper import (
             _is_pg_custom_dump, _resolve_pg_custom_dump, _is_sqlite_file,
             index_sqlite_db, index_sql_dump,
         )
